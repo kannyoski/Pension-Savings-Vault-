@@ -8,6 +8,8 @@
 (define-constant ERR_MINIMUM_DEPOSIT (err u106))
 (define-constant ERR_WITHDRAWAL_LIMIT (err u107))
 (define-constant ERR_TRANSFER_FAILED (err u108))
+(define-constant ERR_RECURRING_NOT_FOUND (err u109))
+(define-constant ERR_INSUFFICIENT_ALLOWANCE (err u110))
 
 (define-constant MIN_DEPOSIT u1000000)
 (define-constant RETIREMENT_AGE_BLOCKS u210240)
@@ -39,6 +41,17 @@
     { employer: principal }
 )
 
+(define-map recurring-deposits
+    { owner: principal }
+    {
+        amount: uint,
+        frequency-blocks: uint,
+        next-deposit-block: uint,
+        is-active: bool,
+        total-executed: uint,
+    }
+)
+
 (define-data-var total-vaults uint u0)
 (define-data-var total-locked-funds uint u0)
 (define-data-var contract-fee-rate uint u100)
@@ -65,6 +78,23 @@
 
 (define-read-only (get-contract-fee-rate)
     (var-get contract-fee-rate)
+)
+
+(define-read-only (get-recurring-deposit (owner principal))
+    (map-get? recurring-deposits { owner: owner })
+)
+
+(define-read-only (is-recurring-deposit-due (owner principal))
+    (match (get-recurring-deposit owner)
+        recurring-data (let (
+                (current-block stacks-block-height)
+                (next-deposit-block (get next-deposit-block recurring-data))
+                (is-active (get is-active recurring-data))
+            )
+            (and is-active (<= next-deposit-block current-block))
+        )
+        false
+    )
 )
 
 (define-read-only (calculate-vesting-amount (owner principal))
@@ -307,6 +337,132 @@
         (asserts! (<= new-rate u1000) ERR_INVALID_AMOUNT)
         (var-set contract-fee-rate new-rate)
         (ok true)
+    )
+)
+
+(define-public (setup-recurring-deposit
+        (amount uint)
+        (frequency-blocks uint)
+    )
+    (let ((current-block stacks-block-height))
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= amount MIN_DEPOSIT) ERR_MINIMUM_DEPOSIT)
+        (asserts! (> frequency-blocks u0) ERR_INVALID_AMOUNT)
+        (asserts! (is-some (get-vault tx-sender)) ERR_VAULT_NOT_FOUND)
+        (map-set recurring-deposits { owner: tx-sender } {
+            amount: amount,
+            frequency-blocks: frequency-blocks,
+            next-deposit-block: (+ current-block frequency-blocks),
+            is-active: true,
+            total-executed: u0,
+        })
+        (ok true)
+    )
+)
+
+(define-public (execute-recurring-deposit (owner principal))
+    (let ((current-block stacks-block-height))
+        (match (get-recurring-deposit owner)
+            recurring-data (let (
+                    (amount (get amount recurring-data))
+                    (frequency-blocks (get frequency-blocks recurring-data))
+                    (next-deposit-block (get next-deposit-block recurring-data))
+                    (is-active (get is-active recurring-data))
+                    (total-executed (get total-executed recurring-data))
+                    (fee (/ (* amount (var-get contract-fee-rate)) u10000))
+                    (net-amount (- amount fee))
+                )
+                (asserts! is-active ERR_UNAUTHORIZED)
+                (asserts! (<= next-deposit-block current-block) ERR_TOO_EARLY)
+                (match (get-vault owner)
+                    vault-data (begin
+                        (match (stx-transfer? amount tx-sender (as-contract tx-sender))
+                            success (begin
+                                (map-set vaults { owner: owner } {
+                                    balance: (+ (get balance vault-data) net-amount),
+                                    creation-block: (get creation-block vault-data),
+                                    last-deposit-block: current-block,
+                                    retirement-block: (get retirement-block vault-data),
+                                    total-deposited: (+ (get total-deposited vault-data)
+                                        net-amount
+                                    ),
+                                    withdrawn: (get withdrawn vault-data),
+                                })
+                                (map-set recurring-deposits { owner: owner } {
+                                    amount: amount,
+                                    frequency-blocks: frequency-blocks,
+                                    next-deposit-block: (+ current-block frequency-blocks),
+                                    is-active: is-active,
+                                    total-executed: (+ total-executed u1),
+                                })
+                                (var-set total-locked-funds
+                                    (+ (var-get total-locked-funds) net-amount)
+                                )
+                                (ok true)
+                            )
+                            error
+                            ERR_TRANSFER_FAILED
+                        )
+                    )
+                    ERR_VAULT_NOT_FOUND
+                )
+            )
+            ERR_RECURRING_NOT_FOUND
+        )
+    )
+)
+
+(define-public (pause-recurring-deposit)
+    (match (get-recurring-deposit tx-sender)
+        recurring-data (begin
+            (map-set recurring-deposits { owner: tx-sender } {
+                amount: (get amount recurring-data),
+                frequency-blocks: (get frequency-blocks recurring-data),
+                next-deposit-block: (get next-deposit-block recurring-data),
+                is-active: false,
+                total-executed: (get total-executed recurring-data),
+            })
+            (ok true)
+        )
+        ERR_RECURRING_NOT_FOUND
+    )
+)
+
+(define-public (resume-recurring-deposit)
+    (let ((current-block stacks-block-height))
+        (match (get-recurring-deposit tx-sender)
+            recurring-data (begin
+                (map-set recurring-deposits { owner: tx-sender } {
+                    amount: (get amount recurring-data),
+                    frequency-blocks: (get frequency-blocks recurring-data),
+                    next-deposit-block: (+ current-block (get frequency-blocks recurring-data)),
+                    is-active: true,
+                    total-executed: (get total-executed recurring-data),
+                })
+                (ok true)
+            )
+            ERR_RECURRING_NOT_FOUND
+        )
+    )
+)
+
+(define-public (update-recurring-amount (new-amount uint))
+    (begin
+        (asserts! (> new-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= new-amount MIN_DEPOSIT) ERR_MINIMUM_DEPOSIT)
+        (match (get-recurring-deposit tx-sender)
+            recurring-data (begin
+                (map-set recurring-deposits { owner: tx-sender } {
+                    amount: new-amount,
+                    frequency-blocks: (get frequency-blocks recurring-data),
+                    next-deposit-block: (get next-deposit-block recurring-data),
+                    is-active: (get is-active recurring-data),
+                    total-executed: (get total-executed recurring-data),
+                })
+                (ok true)
+            )
+            ERR_RECURRING_NOT_FOUND
+        )
     )
 )
 
