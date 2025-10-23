@@ -472,3 +472,38 @@
         (ok true)
     )
 )
+
+(define-read-only (get-collectable-fees)
+    (let (
+            (contract (as-contract tx-sender))
+            (bal (stx-get-balance contract))
+            (locked (var-get total-locked-funds))
+        )
+        (if (> bal locked)
+            (- bal locked)
+            u0
+        )
+    )
+)
+
+(define-public (withdraw-fees (amount uint))
+    (let (
+            (caller tx-sender)
+            (contract (as-contract tx-sender))
+            (bal (stx-get-balance contract))
+            (locked (var-get total-locked-funds))
+            (available (if (> bal locked)
+                (- bal locked)
+                u0
+            ))
+        )
+        (asserts! (is-eq caller CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= amount available) ERR_INSUFFICIENT_BALANCE)
+        (as-contract (match (stx-transfer? amount tx-sender caller)
+            success (ok true)
+            error
+            ERR_TRANSFER_FAILED
+        ))
+    )
+)
