@@ -52,6 +52,11 @@
     }
 )
 
+(define-map beneficiaries
+    { owner: principal }
+    { beneficiary: principal }
+)
+
 (define-data-var total-vaults uint u0)
 (define-data-var total-locked-funds uint u0)
 (define-data-var contract-fee-rate uint u100)
@@ -82,6 +87,10 @@
 
 (define-read-only (get-recurring-deposit (owner principal))
     (map-get? recurring-deposits { owner: owner })
+)
+
+(define-read-only (get-beneficiary (owner principal))
+    (map-get? beneficiaries { owner: owner })
 )
 
 (define-read-only (is-recurring-deposit-due (owner principal))
@@ -337,6 +346,58 @@
         (asserts! (<= new-rate u1000) ERR_INVALID_AMOUNT)
         (var-set contract-fee-rate new-rate)
         (ok true)
+    )
+)
+
+(define-public (set-beneficiary (beneficiary principal))
+    (begin
+        (asserts! (is-some (get-vault tx-sender)) ERR_VAULT_NOT_FOUND)
+        (map-set beneficiaries { owner: tx-sender } { beneficiary: beneficiary })
+        (ok true)
+    )
+)
+
+(define-public (beneficiary-withdraw (owner principal))
+    (let ((current-block stacks-block-height))
+        (match (map-get? beneficiaries { owner: owner })
+            beneficiary-data (let ((beneficiary (get beneficiary beneficiary-data)))
+                (asserts! (is-eq tx-sender beneficiary) ERR_UNAUTHORIZED)
+                (match (get-vault owner)
+                    vault-data (let (
+                            (balance (get balance vault-data))
+                            (retirement-block (get retirement-block vault-data))
+                        )
+                        (asserts! (>= current-block retirement-block)
+                            ERR_TOO_EARLY
+                        )
+                        (asserts! (not (get withdrawn vault-data))
+                            ERR_ALREADY_WITHDRAWN
+                        )
+                        (asserts! (> balance u0) ERR_INSUFFICIENT_BALANCE)
+                        (match (as-contract (stx-transfer? balance tx-sender beneficiary))
+                            success (begin
+                                (map-set vaults { owner: owner } {
+                                    balance: u0,
+                                    creation-block: (get creation-block vault-data),
+                                    last-deposit-block: (get last-deposit-block vault-data),
+                                    retirement-block: retirement-block,
+                                    total-deposited: (get total-deposited vault-data),
+                                    withdrawn: true,
+                                })
+                                (var-set total-locked-funds
+                                    (- (var-get total-locked-funds) balance)
+                                )
+                                (ok true)
+                            )
+                            error
+                            ERR_TRANSFER_FAILED
+                        )
+                    )
+                    ERR_VAULT_NOT_FOUND
+                )
+            )
+            ERR_UNAUTHORIZED
+        )
     )
 )
 
